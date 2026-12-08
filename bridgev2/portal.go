@@ -2977,6 +2977,14 @@ func (portal *Portal) GetIntentFor(ctx context.Context, sender EventSender, sour
 	return intent, true
 }
 
+// canBackfillThreadRoot returns true if a thread root that hasn't been bridged yet can still be
+// sent later by backwards backfill, which uses deterministic event IDs.
+func (portal *Portal) canBackfillThreadRoot() bool {
+	return portal.Bridge.Config.Backfill.Enabled &&
+		portal.Bridge.Config.Backfill.Queue.AnyEnabled() &&
+		portal.Bridge.Matrix.GetCapabilities().BatchSending
+}
+
 func (portal *Portal) getRelationMeta(
 	ctx context.Context,
 	source *UserLogin,
@@ -3041,16 +3049,24 @@ func (portal *Portal) getRelationMeta(
 		threadRoot, err = portal.Bridge.DB.Message.GetFirstThreadMessage(ctx, portal.PortalKey, *currentMsg.ThreadRoot)
 		if err != nil {
 			log.Err(err).Msg("Failed to get thread root message from database")
-		} else if threadRoot == nil {
-			if isBatchSend || portal.Bridge.Config.OutgoingMessageReID {
+		} else if threadRoot == nil || threadRoot.ID != *currentMsg.ThreadRoot {
+			// The root itself hasn't been bridged (yet). If deterministic event IDs are available,
+			// point at the root's own event ID instead of the earliest bridged message in the thread:
+			// that message is usually a thread reply (e.g. after backwards backfill), and using it as
+			// the root would create a thread inside a thread. Live messages can use the deterministic
+			// ID too if backwards backfill can still deliver the root with that ID later.
+			if isBatchSend || portal.Bridge.Config.OutgoingMessageReID || portal.canBackfillThreadRoot() {
 				threadRoot = &database.Message{
 					MXID: portal.Bridge.Matrix.GenerateDeterministicEventID(portal.MXID, portal.PortalKey, *currentMsg.ThreadRoot, ""),
 				}
-			} else {
+			} else if threadRoot == nil {
 				log.Warn().Str("thread_root", string(*currentMsg.ThreadRoot)).Msg("Thread root message not found in database")
 			}
-		} else if prevThreadEvent, err = portal.Bridge.DB.Message.GetLastThreadMessage(ctx, portal.PortalKey, *currentMsg.ThreadRoot); err != nil {
-			log.Err(err).Msg("Failed to get last thread message from database")
+		}
+		if err == nil && threadRoot != nil {
+			if prevThreadEvent, err = portal.Bridge.DB.Message.GetLastThreadMessage(ctx, portal.PortalKey, *currentMsg.ThreadRoot); err != nil {
+				log.Err(err).Msg("Failed to get last thread message from database")
+			}
 		}
 		if prevThreadEvent == nil {
 			prevThreadEvent = ptr.Clone(threadRoot)
